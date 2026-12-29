@@ -1,0 +1,118 @@
+name: Build Wii player
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitppc:latest
+    steps:
+      - shell: bash
+        run: |
+          cat > main.c <<'EOF'
+          #include <gccore.h>
+          #include <wiiuse/wpad.h>
+          #include <malloc.h>
+          #include <string.h>
+          #include <stdlib.h>
+          #include <math.h>
+          typedef struct { u32 t; f32 p[3], r[3], s[3]; u32 c; } Obj;
+          volatile unsigned char scene[12+256*sizeof(Obj)] __attribute__((aligned(32))) = "WIISCENE";
+
+          static void turn(f32 *a, f32 *b, f32 deg) {
+            f32 r = deg*M_PI/180, c = cosf(r), s = sinf(r), x = *a, y = *b;
+            *a = x*c - y*s; *b = x*s + y*c;
+          }
+          static void rot(f32 *v, f32 *r) {
+            turn(&v[0],&v[1],r[2]); turn(&v[2],&v[0],r[1]); turn(&v[1],&v[2],r[0]);
+          }
+          static void vert(Obj *o, f32 x, f32 y, f32 z, f32 nx, f32 ny, f32 nz) {
+            f32 v[3] = {x*o->s[0], y*o->s[1], z*o->s[2]};
+            f32 n[3] = {nx/(o->s[0]?o->s[0]:1), ny/(o->s[1]?o->s[1]:1), nz/(o->s[2]?o->s[2]:1)};
+            rot(v,o->r); rot(n,o->r);
+            f32 len = sqrtf(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
+            f32 k = 0.63f + 0.37f*(len>0 ? n[1]/len : 0);
+            GX_Position3f32(v[0]+o->p[0], v[1]+o->p[1], v[2]+o->p[2]);
+            GX_Color4u8((o->c>>24)*k, ((o->c>>16)&255)*k, ((o->c>>8)&255)*k, 255);
+          }
+          static void box(Obj *o) {
+            GX_Begin(GX_QUADS, GX_VTXFMT0, 24);
+            for (int a=0; a<3; a++) for (int d=-1; d<=1; d+=2) for (int i=0; i<4; i++) {
+              f32 v[3], n[3] = {0,0,0};
+              v[a] = 0.5f*d; n[a] = d;
+              v[(a+1)%3] = (i==1||i==2) ? 0.5f : -0.5f;
+              v[(a+2)%3] = (i>1) ? 0.5f : -0.5f;
+              vert(o, v[0],v[1],v[2], n[0],n[1],n[2]);
+            }
+            GX_End();
+          }
+          static void sphere(Obj *o) {
+            GX_Begin(GX_QUADS, GX_VTXFMT0, 16*12*4);
+            for (int j=0; j<12; j++) for (int i=0; i<16; i++) for (int q=0; q<4; q++) {
+              f32 u = (i+(q==1||q==2))*2*M_PI/16, w = (j+(q>1))*M_PI/12;
+              f32 x = sinf(w)*cosf(u), y = cosf(w), z = sinf(w)*sinf(u);
+              vert(o, x/2,y/2,z/2, x,y,z);
+            }
+            GX_End();
+          }
+          int main(void) {
+            VIDEO_Init(); WPAD_Init();
+            GXRModeObj *m = VIDEO_GetPreferredMode(NULL);
+            void *xfb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(m));
+            VIDEO_Configure(m); VIDEO_SetNextFramebuffer(xfb); VIDEO_SetBlack(FALSE);
+            VIDEO_Flush(); VIDEO_WaitVSync();
+            void *fifo = memalign(32, 256*1024);
+            memset(fifo, 0, 256*1024);
+            GX_Init(fifo, 256*1024);
+            GX_SetCopyClear((GXColor){32,48,64,255}, GX_MAX_Z24);
+            GX_SetViewport(0,0,m->fbWidth,m->efbHeight,0,1);
+            GX_SetScissor(0,0,m->fbWidth,m->efbHeight);
+            GX_SetDispCopySrc(0,0,m->fbWidth,m->efbHeight);
+            GX_SetDispCopyYScale(GX_GetYScaleFactor(m->efbHeight,m->xfbHeight));
+            GX_SetDispCopyDst(m->fbWidth,m->xfbHeight);
+            GX_SetCopyFilter(m->aa,m->sample_pattern,GX_TRUE,m->vfilter);
+            GX_SetCullMode(GX_CULL_NONE);
+            GX_ClearVtxDesc();
+            GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+            GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+            GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+            GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+            GX_SetNumChans(1); GX_SetNumTexGens(0);
+            GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+            GX_SetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+            Mtx44 proj; guPerspective(proj, 60, 4.0f/3.0f, 0.1f, 500);
+            GX_LoadProjectionMtx(proj, GX_PERSPECTIVE);
+            f32 yaw = 0.6f, pitch = 0.5f, dist = 14;
+            while (1) {
+              WPAD_ScanPads();
+              u32 h = WPAD_ButtonsHeld(0);
+              if (h & WPAD_BUTTON_HOME) break;
+              if (h & WPAD_BUTTON_LEFT) yaw -= 0.03f;
+              if (h & WPAD_BUTTON_RIGHT) yaw += 0.03f;
+              if (h & WPAD_BUTTON_UP && pitch < 1.5f) pitch += 0.02f;
+              if (h & WPAD_BUTTON_DOWN && pitch > 0.05f) pitch -= 0.02f;
+              if (h & WPAD_BUTTON_PLUS && dist > 3) dist -= 0.2f;
+              if (h & WPAD_BUTTON_MINUS && dist < 60) dist += 0.2f;
+              guVector cam = {dist*cosf(pitch)*sinf(yaw), dist*sinf(pitch), dist*cosf(pitch)*cosf(yaw)};
+              guVector up = {0,1,0}, at = {0,0,0};
+              Mtx view; guLookAt(view, &cam, &up, &at);
+              GX_LoadPosMtxImm(view, GX_PNMTX0);
+              GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+              GX_SetColorUpdate(GX_TRUE);
+              u32 count = *(volatile u32*)(scene+8);
+              Obj *o = (Obj*)(scene+12);
+              for (u32 i=0; i<count && i<256; i++) o[i].t ? sphere(&o[i]) : box(&o[i]);
+              GX_DrawDone();
+              GX_CopyDisp(xfb, GX_TRUE);
+              VIDEO_Flush(); VIDEO_WaitVSync();
+            }
+            return 0;
+          }
+          EOF
+          P=/opt/devkitpro
+          $P/devkitPPC/bin/powerpc-eabi-gcc -O2 -DGEKKO -mrvl -mcpu=750 -meabi -mhard-float main.c \
+            -I$P/libogc/include -L$P/libogc/lib/wii -lwiiuse -lbte -logc -lm -o player.elf
+          $P/tools/bin/elf2dol player.elf player.dol
+          (printf 'window.PLAYER_DOL_B64="'; base64 -w0 player.dol; printf '";') > player.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: player
+          path: player.js
